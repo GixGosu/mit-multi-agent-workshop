@@ -1,0 +1,26 @@
+# Financial data - never commit real transaction data
+*.csv
+*.xlsx
+*.xls
+
+# Environment / credentials
+.env
+.env.*
+
+# n8n local data
+.n8n/
+
+# Node
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Generated dashboards (contain personal financial data)
+*.html
+!README.md
+
+# Editor
+.vscode/
+.idea/

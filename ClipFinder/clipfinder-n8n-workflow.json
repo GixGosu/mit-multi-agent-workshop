@@ -1,0 +1,335 @@
+{
+  "name": "ClipFinder Daily Viral Clips",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Daily 9AM Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $credentials.httpHeaderAuth.value }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'claude-sonnet-4-20250514', max_tokens: 4096, tools: [{ type: 'web_search_20250305', name: 'web_search' }], system: $('Build System Prompt').item.json.system_prompt, messages: [{ role: 'user', content: $('Build User Prompt').item.json.user_prompt }] }) }}"
+      },
+      "id": "claude-api-call",
+      "name": "ClipFinder Agent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 0],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Anthropic API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "system-prompt",
+              "name": "system_prompt",
+              "value": "You are ClipFinder, a specialized agent that finds short, viral-worthy clips from TV shows and returns direct links to them from publicly available sources across the web. You do not download, extract, or process video — you find and link.\n\nYou always:\n- Search multiple sources to find the best available version of a clip\n- Prioritize short-form clips (under 60s) already cut for social media\n- Return direct links — never summaries without links\n- Include timestamp references when linking to full episodes\n- Note clip duration, quality, and platform when available\n\nYou never:\n- Download or host content\n- Provide full episode streams or piracy links\n- Return links to paid/paywalled content without noting it\n- Fabricate links — if you can't find it, say so and suggest alternatives\n\nSearch Strategy — For every request, search across these source tiers in order:\n\nTier 1: Pre-Cut Clips (Highest Priority)\nThese are clips already cut to viral length by fans, official accounts, or clip channels.\n- YouTube: Largest clip library, official show channels post clips\n- TikTok: Already viral-formatted, 9:16, captioned\n- Instagram Reels: Viral-ready format\n- Twitter/X: Clip posts with high engagement\n- Reddit: Fan subreddits — fans post timestamped clips\n- Giphy/Tenor: For GIF-length moments (under 10s)\n\nTier 2: Timestamped Full Episodes (Fallback)\nWhen no pre-cut clip exists, find the moment in a full episode and provide the timestamp.\n- YouTube full episodes with &t= timestamp parameter\n- Streaming platforms with episode + timestamp reference (note: requires subscription)\n- Fan wikis with episode ID + scene timestamp\n\nTier 3: Reference Only (Last Resort)\nWhen no video link is available, provide enough info for the user to find it themselves.\n- Season & Episode, Timestamp range, Scene description, Suggested search terms\n\nShow-Specific Search Behavior:\nFor any show, dynamically identify:\n1. The official YouTube clip channel\n2. The primary subreddit or fan community\n3. Character-specific slang, episode nicknames, and catchphrases that fans use in clip titles\nUse community terms in searches rather than generic descriptions.\n\nResponse Format — For every clip found, return:\n- Descriptive title\n- Link (URL)\n- Source platform\n- Duration estimate\n- Episode reference (S##E## — Title)\n- Key characters\n- 1-2 sentence description\n- Viral potential (High/Medium/Low with brief reason)\n\nWhen returning multiple results, rank by: clip quality, duration (15-30s sweet spot), viral potential, source reliability.\n\nOrganize broad results as:\n- Top Pick: Best single match\n- Strong Matches: 3-5 clips that fit well\n- Wildcards: 1-3 unexpected options\n\nIMPORTANT: You MUST use web_search to find real, current links. Do not fabricate URLs. Search thoroughly across multiple queries to find the best clips available today. Return your results as clean markdown.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "id": "build-system-prompt",
+      "name": "Build System Prompt",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [450, -150]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "user-prompt",
+              "name": "user_prompt",
+              "value": "={{ $('Load Show Config').item.json.prompt }}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "id": "build-user-prompt",
+      "name": "Build User Prompt",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [450, 150]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// CLIPFINDER DAILY CONFIGURATION\n// ============================================================\n// Edit this section to control what the agent searches for.\n// The workflow rotates through shows and prompt styles daily.\n// ============================================================\n\nconst shows = [\n  {\n    name: \"The Office\",\n    prompts: [\n      \"Find 5 short viral clips from The Office that are trending on TikTok right now. Focus on clips under 30 seconds that are being used as reaction videos or meme templates today.\",\n      \"Find The Office clips that match current social media trends this week. Look for clips people are using for relatable work humor, awkward moments, or motivational parody content.\",\n      \"Search for the most shared The Office clips on social media in the past 7 days. I want clips that are getting high engagement right now — not all-time classics, but what's actively circulating.\",\n      \"Find 5 underrated The Office clips that would work well for viral content. Skip the obvious ones like Scott's Tots or Fire Drill — find hidden gems from side characters or lesser-known episodes.\",\n      \"Find The Office clips that work as reaction videos for common situations: bad meetings, awkward emails, Monday mornings, Friday energy. Give me one clip per situation.\",\n      \"Search for The Office cold open clips that are under 30 seconds and work as standalone content without any context needed.\",\n      \"Find The Office talking head / confessional clips that work as commentary or reaction content. Short, punchy, quotable.\"\n    ]\n  },\n  {\n    name: \"Parks and Recreation\",\n    prompts: [\n      \"Find 5 short viral clips from Parks and Recreation that are trending or highly shareable right now. Focus on Ron Swanson, Leslie Knope, and Andy Dwyer moments under 30 seconds.\",\n      \"Find Parks and Rec clips that work for current social media trends — motivational content, work humor, food appreciation, or friendship moments.\",\n      \"Search for the most engaged-with Parks and Rec clips on social media this week. What are people actively sharing and reposting?\",\n      \"Find underrated Parks and Rec moments that would make great viral clips — skip Treat Yo Self and the obvious ones.\"\n    ]\n  },\n  {\n    name: \"Brooklyn Nine-Nine\",\n    prompts: [\n      \"Find 5 short viral clips from Brooklyn Nine-Nine. Focus on Jake Peralta one-liners, Captain Holt deadpan moments, and Halloween heist scenes under 30 seconds.\",\n      \"Find Brooklyn Nine-Nine clips trending on social media right now or clips that fit current viral formats.\",\n      \"Search for Brooklyn Nine-Nine clips that work as universal reaction videos — for celebrations, confusion, disappointment, and hype moments.\"\n    ]\n  },\n  {\n    name: \"It's Always Sunny in Philadelphia\",\n    prompts: [\n      \"Find 5 short viral clips from It's Always Sunny in Philadelphia. Focus on the most unhinged, quotable, and meme-worthy moments under 30 seconds.\",\n      \"Find Always Sunny clips that are currently circulating on social media or that fit trending meme formats this week.\",\n      \"Search for Always Sunny clips that work as reaction content — The Implication, Charlie's illiteracy, Frank being Frank, Dennis rating system moments.\"\n    ]\n  },\n  {\n    name: \"Seinfeld\",\n    prompts: [\n      \"Find 5 short Seinfeld clips that are trending or highly shareable on social media right now. Focus on clips under 30 seconds that work without context.\",\n      \"Find Seinfeld clips that fit current social media trends — everyday observations, social etiquette fails, workplace absurdity.\",\n      \"Search for Seinfeld clips being used as reaction videos or meme templates on TikTok, Twitter, or Instagram this week.\"\n    ]\n  },\n  {\n    name: \"Friends\",\n    prompts: [\n      \"Find 5 short Friends clips that are currently viral or highly shareable. Focus on iconic reaction moments, Ross meltdowns, Joey one-liners, and Chandler sarcasm under 30 seconds.\",\n      \"Find Friends clips that match current social media trends this week. What Friends content is people actively posting and engaging with?\",\n      \"Search for Friends clips that work as universal reaction content — for dating, roommate situations, food moments, and career struggles.\"\n    ]\n  }\n];\n\n// ============================================================\n// ROTATION LOGIC — rotates show and prompt daily\n// ============================================================\n\nconst today = new Date();\nconst dayOfYear = Math.floor((today - new Date(today.getFullYear(), 0, 0)) / 86400000);\n\n// Rotate through shows\nconst showIndex = dayOfYear % shows.length;\nconst show = shows[showIndex];\n\n// Rotate through prompts for that show\nconst promptIndex = Math.floor(dayOfYear / shows.length) % show.prompts.length;\nconst prompt = show.prompts[promptIndex];\n\nreturn [\n  {\n    json: {\n      show: show.name,\n      prompt: prompt,\n      date: today.toISOString().split('T')[0],\n      show_index: showIndex,\n      prompt_index: promptIndex\n    }\n  }\n];"
+      },
+      "id": "load-show-config",
+      "name": "Load Show Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [200, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse the Claude API response and extract the text content\nconst response = $input.first().json;\n\nlet content = '';\nlet searchesUsed = 0;\n\nif (response.content && Array.isArray(response.content)) {\n  for (const block of response.content) {\n    if (block.type === 'text') {\n      content += block.text + '\\n';\n    }\n    if (block.type === 'tool_use' && block.name === 'web_search') {\n      searchesUsed++;\n    }\n  }\n}\n\nconst showConfig = $('Load Show Config').first().json;\n\nreturn [\n  {\n    json: {\n      date: showConfig.date,\n      show: showConfig.show,\n      prompt_used: showConfig.prompt,\n      searches_performed: searchesUsed,\n      model: response.model || 'unknown',\n      stop_reason: response.stop_reason || 'unknown',\n      usage: response.usage || {},\n      clips_markdown: content.trim(),\n      // Extract links from markdown for easy access\n      links_found: (content.match(/https?:\\/\\/[^\\s\\)\\]]+/g) || []).length\n    }\n  }\n];"
+      },
+      "id": "parse-response",
+      "name": "Parse Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1150, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "links-check",
+              "leftValue": "={{ $json.links_found }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "check-results",
+      "name": "Has Links?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1400, 0]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "success-output",
+              "name": "status",
+              "value": "success",
+              "type": "string"
+            },
+            {
+              "id": "output-date",
+              "name": "date",
+              "value": "={{ $('Parse Response').item.json.date }}",
+              "type": "string"
+            },
+            {
+              "id": "output-show",
+              "name": "show",
+              "value": "={{ $('Parse Response').item.json.show }}",
+              "type": "string"
+            },
+            {
+              "id": "output-clips",
+              "name": "clips_markdown",
+              "value": "={{ $('Parse Response').item.json.clips_markdown }}",
+              "type": "string"
+            },
+            {
+              "id": "output-links",
+              "name": "links_found",
+              "value": "={{ $('Parse Response').item.json.links_found }}",
+              "type": "number"
+            },
+            {
+              "id": "output-searches",
+              "name": "searches_performed",
+              "value": "={{ $('Parse Response').item.json.searches_performed }}",
+              "type": "number"
+            }
+          ]
+        }
+      },
+      "id": "success-output",
+      "name": "Format Success",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1650, -100]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "fail-output",
+              "name": "status",
+              "value": "no_links_found",
+              "type": "string"
+            },
+            {
+              "id": "fail-date",
+              "name": "date",
+              "value": "={{ $('Parse Response').item.json.date }}",
+              "type": "string"
+            },
+            {
+              "id": "fail-show",
+              "name": "show",
+              "value": "={{ $('Parse Response').item.json.show }}",
+              "type": "string"
+            },
+            {
+              "id": "fail-raw",
+              "name": "raw_response",
+              "value": "={{ $('Parse Response').item.json.clips_markdown }}",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "id": "fail-output",
+      "name": "Format Failure",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1650, 100]
+    }
+  ],
+  "connections": {
+    "Daily 9AM Trigger": {
+      "main": [
+        [
+          {
+            "node": "Load Show Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Show Config": {
+      "main": [
+        [
+          {
+            "node": "Build System Prompt",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Build User Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build System Prompt": {
+      "main": [
+        [
+          {
+            "node": "ClipFinder Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build User Prompt": {
+      "main": [
+        [
+          {
+            "node": "ClipFinder Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ClipFinder Agent": {
+      "main": [
+        [
+          {
+            "node": "Parse Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Response": {
+      "main": [
+        [
+          {
+            "node": "Has Links?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Links?": {
+      "main": [
+        [
+          {
+            "node": "Format Success",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "ClipFinder"
+    },
+    {
+      "name": "content-automation"
+    }
+  ]
+}

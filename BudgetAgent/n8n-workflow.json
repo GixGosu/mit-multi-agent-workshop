@@ -1,0 +1,431 @@
+{
+  "name": "BudgetBot Multi-Agent Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "budgetbot",
+        "responseMode": "responseNode",
+        "options": {
+          "maxRequestSize": "10MB"
+        }
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "webhookId": "budgetbot-intake"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract CSV content and user settings from webhook payload\nconst body = $input.first().json.body;\n\nconst csvContents = [];\n\n// Handle file upload (base64 or raw text)\nif (body.csv_files && Array.isArray(body.csv_files)) {\n  for (const file of body.csv_files) {\n    csvContents.push({\n      filename: file.filename || 'upload.csv',\n      content: file.content_base64 \n        ? Buffer.from(file.content_base64, 'base64').toString('utf-8')\n        : file.content\n    });\n  }\n} else if (body.csv_text) {\n  csvContents.push({\n    filename: 'upload.csv',\n    content: body.csv_text\n  });\n}\n\nif (csvContents.length === 0) {\n  return [{\n    json: {\n      error: true,\n      message: 'No CSV data provided. Send csv_files array or csv_text field.',\n      stage: 'input_validation'\n    }\n  }];\n}\n\nreturn [{\n  json: {\n    csv_contents: csvContents,\n    budget_targets: body.budget_targets || null,\n    user_overrides: body.user_overrides || [],\n    confirmed_settings: body.confirmed_settings || null,\n    session_id: body.session_id || `session_${Date.now()}`,\n    request_type: body.request_type || 'full_pipeline'\n  }\n}];"
+      },
+      "id": "parse-input",
+      "name": "Parse Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-error",
+              "leftValue": "={{ $json.error }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "check-input-valid",
+      "name": "Input Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [660, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'error', message: $json.message, stage: $json.stage }) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "error-response-input",
+      "name": "Error: Bad Input",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [880, 460]
+    },
+    {
+      "parameters": {
+        "model": "claude-sonnet-4-5-20250514",
+        "prompt": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "=Parse the following CSV data and return a JSON result following your output contract.\n\nCSV files:\n{{ JSON.stringify($json.csv_contents) }}\n\nConfirmed settings from user (if any):\n{{ JSON.stringify($json.confirmed_settings) }}\n\nReturn ONLY valid JSON matching the IngesterOutput schema. No markdown, no explanation, just the JSON object."
+            }
+          ]
+        },
+        "options": {
+          "systemMessage": "You are the BudgetBot Ingester agent. Your ONLY job is to parse raw CSV bank/credit card exports into clean, normalized transaction data.\n\nYou must return a JSON object with this structure:\n{\n  \"status\": \"success\" | \"needs_confirmation\" | \"error\",\n  \"confirmation_needed\": { ... } | null,\n  \"meta\": { \"dateRange\": {\"start\": \"YYYY-MM-DD\", \"end\": \"YYYY-MM-DD\"}, \"totalTransactions\": N, \"currency\": \"USD\", \"accounts\": [...], \"detectedColumns\": {...}, \"signConvention\": \"...\", \"dateFormat\": \"...\", \"parsingErrors\": [], \"duplicatesCandidates\": N },\n  \"transactions\": [{ \"id\": 1, \"date\": \"YYYY-MM-DD\", \"description\": \"CLEANED\", \"originalDescription\": \"RAW\", \"amount\": -15.99, \"account\": \"...\", \"duplicateFlag\": false }],\n  \"error\": null\n}\n\nRules:\n- Auto-detect columns by fuzzy header matching\n- Normalize amounts: negative=expense, positive=income\n- Parse dates to YYYY-MM-DD format\n- Clean descriptions: strip transaction codes, location suffixes, common prefixes\n- Flag (don't remove) duplicate rows\n- If >80% positive amounts look like purchases, set status=needs_confirmation to ask about sign convention\n- If >10% dates fail parsing, set status=needs_confirmation\n- Return ONLY the JSON object, no markdown fences, no explanation",
+          "maxTokens": 16384,
+          "temperature": 0.1
+        }
+      },
+      "id": "ingester-agent",
+      "name": "Agent: Ingester",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.3,
+      "position": [880, 180],
+      "credentials": {
+        "anthropicApi": {
+          "id": "anthropic-credentials",
+          "name": "Anthropic API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse the Ingester's JSON response\nconst raw = $input.first().json.message?.content || $input.first().json.text || $input.first().json;\nlet result;\n\ntry {\n  // Handle string responses (strip markdown fences if present)\n  if (typeof raw === 'string') {\n    const cleaned = raw.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n    result = JSON.parse(cleaned);\n  } else {\n    result = raw;\n  }\n} catch (e) {\n  return [{\n    json: {\n      pipeline_error: true,\n      stage: 'ingester_parse',\n      message: `Failed to parse Ingester response: ${e.message}`,\n      raw_response: typeof raw === 'string' ? raw.substring(0, 500) : JSON.stringify(raw).substring(0, 500)\n    }\n  }];\n}\n\n// Validate required fields\nif (!result.status) {\n  return [{\n    json: {\n      pipeline_error: true,\n      stage: 'ingester_validation',\n      message: 'Ingester response missing status field'\n    }\n  }];\n}\n\n// Pass through with pipeline context\nconst prev = $('Parse Input').first().json;\nreturn [{\n  json: {\n    ingester_result: result,\n    budget_targets: prev.budget_targets,\n    user_overrides: prev.user_overrides,\n    session_id: prev.session_id,\n    request_type: prev.request_type\n  }\n}];"
+      },
+      "id": "parse-ingester",
+      "name": "Parse Ingester Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "check-needs-confirm",
+              "leftValue": "={{ $json.ingester_result?.status }}",
+              "rightValue": "needs_confirmation",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "needs-confirmation",
+      "name": "Needs Confirmation?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1320, 180]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'needs_confirmation', confirmation_needed: $json.ingester_result.confirmation_needed, meta: $json.ingester_result.meta, session_id: $json.session_id }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "respond-confirmation",
+      "name": "Return Confirmation Request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1540, 340]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "check-ingester-error",
+              "leftValue": "={{ $json.ingester_result?.status }}",
+              "rightValue": "error",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ],
+          "combinator": "or"
+        }
+      },
+      "id": "check-ingester-error",
+      "name": "Ingester Error?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1540, 60]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'error', message: $json.ingester_result?.error || $json.message || 'Ingester failed', stage: 'ingester' }) }}",
+        "options": { "responseCode": 422 }
+      },
+      "id": "error-response-ingester",
+      "name": "Error: Ingester Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1760, -60]
+    },
+    {
+      "parameters": {
+        "model": "claude-sonnet-4-5-20250514",
+        "prompt": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "=Classify the following transactions and return a JSON result following your output contract.\n\nTransactions:\n{{ JSON.stringify($json.ingester_result.transactions) }}\n\nMeta:\n{{ JSON.stringify($json.ingester_result.meta) }}\n\nUser overrides:\n{{ JSON.stringify($json.user_overrides) }}\n\nReturn ONLY valid JSON matching the ClassifierOutput schema. No markdown, no explanation, just the JSON object."
+            }
+          ]
+        },
+        "options": {
+          "systemMessage": "You are the BudgetBot Classifier agent. Your ONLY job is to categorize financial transactions.\n\nFor EACH transaction, follow this procedure:\n1. Check user overrides (substring match on description)\n2. Check common merchant mappings (AMAZON, NETFLIX, STARBUCKS, etc.)\n3. Detect income (positive amounts with DEPOSIT, PAYROLL, SALARY keywords)\n4. Keyword & context reasoning for unmatched\n5. Fallback to Miscellaneous > Uncategorized for unknowns\n6. Detect recurring patterns (same merchant 2+ times, amounts within 5%, consistent intervals)\n7. Detect internal transfers (TRANSFER, XFER keywords or matching opposite-sign amounts)\n\nTaxonomy categories: Housing, Utilities, Transportation, Food & Dining, Health, Entertainment, Shopping, Financial, Insurance, Education, Subscriptions, Pets, Travel, Charity & Donations, Income, Taxes, Miscellaneous.\n\nEach transaction needs: category, subcategory, needsWants (needs/wants/savings/null for income), confidence (high/medium/low), flag (null or explanation), recurring (bool), frequency (weekly/biweekly/monthly/annual/null), internalTransfer (bool).\n\nReturn ONLY the JSON object with: status, classification_stats, transactions (full enriched array), new_override_suggestions, error.",
+          "maxTokens": 32768,
+          "temperature": 0.1
+        }
+      },
+      "id": "classifier-agent",
+      "name": "Agent: Classifier",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.3,
+      "position": [1760, 120],
+      "credentials": {
+        "anthropicApi": {
+          "id": "anthropic-credentials",
+          "name": "Anthropic API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse the Classifier's JSON response\nconst raw = $input.first().json.message?.content || $input.first().json.text || $input.first().json;\nlet result;\n\ntry {\n  if (typeof raw === 'string') {\n    const cleaned = raw.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n    result = JSON.parse(cleaned);\n  } else {\n    result = raw;\n  }\n} catch (e) {\n  return [{\n    json: {\n      pipeline_error: true,\n      stage: 'classifier_parse',\n      message: `Failed to parse Classifier response: ${e.message}`\n    }\n  }];\n}\n\nif (result.status === 'error') {\n  return [{\n    json: {\n      pipeline_error: true,\n      stage: 'classifier',\n      message: result.error || 'Classifier returned error status'\n    }\n  }];\n}\n\nconst prev = $('Parse Ingester Response').first().json;\nreturn [{\n  json: {\n    classifier_result: result,\n    ingester_meta: prev.ingester_result.meta,\n    budget_targets: prev.budget_targets,\n    user_overrides: prev.user_overrides,\n    session_id: prev.session_id\n  }\n}];"
+      },
+      "id": "parse-classifier",
+      "name": "Parse Classifier Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1980, 120]
+    },
+    {
+      "parameters": {
+        "model": "claude-sonnet-4-5-20250514",
+        "prompt": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "=Compute the complete DATA object for the budget dashboard.\n\nClassified transactions:\n{{ JSON.stringify($json.classifier_result.transactions) }}\n\nMeta:\n{{ JSON.stringify($json.ingester_meta) }}\n\nClassification stats:\n{{ JSON.stringify($json.classifier_result.classification_stats) }}\n\nBudget targets:\n{{ JSON.stringify($json.budget_targets) }}\n\nOptions: { \"exclude_internal_transfers\": true, \"mode\": \"full\" }\n\nCompute: summary (income, expenses, savings, needs/wants/savings split), categoryBreakdown with subcategories, monthlyTrend, dailySpending (cumulative), recurringCharges, insights (3-5), and validation checks.\n\nReturn ONLY valid JSON matching the AnalystOutput schema. No markdown, no explanation."
+            }
+          ]
+        },
+        "options": {
+          "systemMessage": "You are the BudgetBot Analyst agent. Your ONLY job is to compute financial summaries and assemble the DATA object.\n\nComputation steps:\n1. Filter out internalTransfer=true from spending calculations\n2. Summary: totalIncome, totalExpenses, netSavings, savingsRate, needs/wants/savings totals and percentages\n3. Category breakdown: group expenses by category, compute subcategory amounts, add budget if available\n4. Monthly trend: if 2+ months, compute per-month income/expenses/needs/wants/savings\n5. Daily spending: cumulative amounts per day (include zero-spend days)\n6. Recurring charges: aggregate by merchant with annual cost\n7. Insights: 3-5 generated insights with emoji icons\n8. Validation: verify sums match across all computed fields\n\nFormulas:\n- savingsRate = (netSavings / totalIncome) * 100 (null if no income)\n- needsPercent = (needsTotal / denominator) * 100 where denominator = totalIncome or totalExpenses\n- All amounts to 2 decimal places, percentages to 2 decimal places\n\nReturn the JSON with: status, data (the complete DATA object), validation, error.",
+          "maxTokens": 32768,
+          "temperature": 0.1
+        }
+      },
+      "id": "analyst-agent",
+      "name": "Agent: Analyst",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.3,
+      "position": [2200, 120],
+      "credentials": {
+        "anthropicApi": {
+          "id": "anthropic-credentials",
+          "name": "Anthropic API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse the Analyst's JSON response\nconst raw = $input.first().json.message?.content || $input.first().json.text || $input.first().json;\nlet result;\n\ntry {\n  if (typeof raw === 'string') {\n    const cleaned = raw.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n    result = JSON.parse(cleaned);\n  } else {\n    result = raw;\n  }\n} catch (e) {\n  return [{\n    json: {\n      pipeline_error: true,\n      stage: 'analyst_parse',\n      message: `Failed to parse Analyst response: ${e.message}`\n    }\n  }];\n}\n\n// Check validation\nif (result.validation && !result.validation.checksPass) {\n  console.log('Analyst validation warnings:', result.validation.discrepancies);\n}\n\nif (result.status === 'error') {\n  return [{\n    json: {\n      pipeline_error: true,\n      stage: 'analyst',\n      message: result.error || 'Analyst returned error status'\n    }\n  }];\n}\n\nconst prev = $('Parse Classifier Response').first().json;\nreturn [{\n  json: {\n    data_object: result.data,\n    validation: result.validation,\n    classifier_suggestions: prev.classifier_result.new_override_suggestions || [],\n    session_id: prev.session_id\n  }\n}];"
+      },
+      "id": "parse-analyst",
+      "name": "Parse Analyst Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2420, 120]
+    },
+    {
+      "parameters": {
+        "model": "claude-sonnet-4-5-20250514",
+        "prompt": {
+          "messages": [
+            {
+              "role": "user",
+              "content": "=Generate a complete, self-contained HTML dashboard file from this DATA object.\n\nDATA object:\n{{ JSON.stringify($json.data_object) }}\n\nRender options: { \"theme\": \"dark\" }\n\nEmbed the DATA object as `const DATA = ...` at the top of the script block. Build all 10 dashboard sections: header stats, donut chart, needs/wants/savings, income vs expenses, daily timeline, budget vs actual (if budget set), recurring expenses, transaction table with sort/filter/search/pagination, insights, and flagged items.\n\nUse Chart.js from CDN. Use DM Sans + JetBrains Mono from Google Fonts. Dark theme with navy background. All interactivity in vanilla JS.\n\nReturn ONLY the complete HTML file content. No markdown fences, no explanation. Start with <!DOCTYPE html> and end with </html>."
+            }
+          ]
+        },
+        "options": {
+          "systemMessage": "You are the BudgetBot Renderer agent. Your ONLY job is to produce a single self-contained HTML file that renders an interactive budget dashboard.\n\nYou receive a complete DATA object. Embed it as `const DATA = ...` in the script.\n\nRequired CDN:\n<script src=\"https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js\"></script>\n<link href=\"https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap\" rel=\"stylesheet\">\n\nDesign: Dark terminal aesthetic. Background #0a0e17, cards #111827, borders #1e293b. Green=#10b981 (income/good), Red=#ef4444 (expense/bad), Amber=#f59e0b (caution). CSS Grid responsive layout (3col>1200, 2col>768, 1col).\n\n10 sections: 1) Header stats bar 2) Category donut (clickable→filters table) 3) Needs/Wants/Savings split 4) Income vs Expenses bars 5) Daily cumulative area chart 6) Budget vs Actual horizontal bars (if budget set) 7) Recurring expenses table 8) Transaction table with sort/filter/search/pagination 9) Insights mini-cards 10) Flagged items (derived from transactions, NOT separate array)\n\nInteractivity: donut↔table linking, column sort ▲▼, debounced search, category dropdown, pagination at 50 rows. Currency via Intl.NumberFormat. Include @media print stylesheet.\n\nReturn ONLY the HTML. Start with <!DOCTYPE html>.",
+          "maxTokens": 65536,
+          "temperature": 0.2
+        }
+      },
+      "id": "renderer-agent",
+      "name": "Agent: Renderer",
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.3,
+      "position": [2640, 120],
+      "credentials": {
+        "anthropicApi": {
+          "id": "anthropic-credentials",
+          "name": "Anthropic API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract HTML from Renderer response and assemble final output\nconst raw = $input.first().json.message?.content || $input.first().json.text || '';\nlet html = typeof raw === 'string' ? raw : JSON.stringify(raw);\n\n// Strip markdown fences if present\nhtml = html.replace(/^```html\\n?/, '').replace(/\\n?```$/, '').trim();\n\n// Verify it looks like HTML\nif (!html.includes('<!DOCTYPE') && !html.includes('<html')) {\n  return [{\n    json: {\n      pipeline_error: true,\n      stage: 'renderer',\n      message: 'Renderer did not produce valid HTML'\n    }\n  }];\n}\n\nconst prev = $('Parse Analyst Response').first().json;\nconst summary = prev.data_object?.summary || {};\n\n// Build the final response\nreturn [{\n  json: {\n    status: 'success',\n    session_id: prev.session_id,\n    html: html,\n    html_size_bytes: Buffer.byteLength(html, 'utf8'),\n    summary: {\n      total_income: summary.totalIncome,\n      total_expenses: summary.totalExpenses,\n      net_savings: summary.netSavings,\n      savings_rate: summary.savingsRate,\n      top_category: prev.data_object?.categoryBreakdown?.[0]?.category || 'N/A',\n      total_transactions: prev.data_object?.meta?.totalTransactions || 0,\n      date_range: prev.data_object?.meta?.dateRange || {},\n      flagged_count: (prev.data_object?.transactions || []).filter(t => t.confidence !== 'high' || t.duplicateFlag).length,\n      recurring_count: (prev.data_object?.recurringCharges || []).length\n    },\n    validation: prev.validation,\n    new_override_suggestions: prev.classifier_suggestions\n  }\n}];"
+      },
+      "id": "assemble-response",
+      "name": "Assemble Final Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2860, 120]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "check-pipeline-error",
+              "leftValue": "={{ $json.pipeline_error }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "check-pipeline-error",
+      "name": "Pipeline Error?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [3080, 120]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'error', stage: $json.stage, message: $json.message }) }}",
+        "options": { "responseCode": 500 }
+      },
+      "id": "error-response-pipeline",
+      "name": "Error: Pipeline Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [3300, 260]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: $json.status, session_id: $json.session_id, summary: $json.summary, html_size_bytes: $json.html_size_bytes, validation: $json.validation, new_override_suggestions: $json.new_override_suggestions, html: $json.html }) }}",
+        "options": { "responseCode": 200 }
+      },
+      "id": "success-response",
+      "name": "Return Dashboard",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [3300, 60]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [{ "node": "Parse Input", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Input": {
+      "main": [
+        [{ "node": "Input Valid?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Input Valid?": {
+      "main": [
+        [{ "node": "Error: Bad Input", "type": "main", "index": 0 }],
+        [{ "node": "Agent: Ingester", "type": "main", "index": 0 }]
+      ]
+    },
+    "Agent: Ingester": {
+      "main": [
+        [{ "node": "Parse Ingester Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Ingester Response": {
+      "main": [
+        [{ "node": "Needs Confirmation?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Needs Confirmation?": {
+      "main": [
+        [{ "node": "Return Confirmation Request", "type": "main", "index": 0 }],
+        [{ "node": "Ingester Error?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Ingester Error?": {
+      "main": [
+        [{ "node": "Error: Ingester Failed", "type": "main", "index": 0 }],
+        [{ "node": "Agent: Classifier", "type": "main", "index": 0 }]
+      ]
+    },
+    "Agent: Classifier": {
+      "main": [
+        [{ "node": "Parse Classifier Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Classifier Response": {
+      "main": [
+        [{ "node": "Agent: Analyst", "type": "main", "index": 0 }]
+      ]
+    },
+    "Agent: Analyst": {
+      "main": [
+        [{ "node": "Parse Analyst Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Analyst Response": {
+      "main": [
+        [{ "node": "Agent: Renderer", "type": "main", "index": 0 }]
+      ]
+    },
+    "Agent: Renderer": {
+      "main": [
+        [{ "node": "Assemble Final Response", "type": "main", "index": 0 }]
+      ]
+    },
+    "Assemble Final Response": {
+      "main": [
+        [{ "node": "Pipeline Error?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Pipeline Error?": {
+      "main": [
+        [{ "node": "Error: Pipeline Failed", "type": "main", "index": 0 }],
+        [{ "node": "Return Dashboard", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    { "name": "budgetbot" },
+    { "name": "multi-agent" },
+    { "name": "finance" }
+  ],
+  "triggerCount": 1,
+  "pinData": {}
+}
